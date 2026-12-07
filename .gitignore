@@ -1,0 +1,16 @@
+node_modules/
+dist/
+*.js.map
+
+# Jangan pernah commit credentials
+~/.gopaycli/
+.env
+*.env
+session.json
+config.json
+
+*.xapk
+*.apk
+.env.*
+merchant-session.json
+.gopaycli/
