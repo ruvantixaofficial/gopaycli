@@ -109,8 +109,6 @@ CLI menyimpan satu sesi merchant lokal. Pada dashboard banyak penjual, backend h
 - Telegram owner: [@ruvantixa](https://t.me/ruvantixa)
 - WhatsApp: [085861729278](https://wa.me/6285861729278)
 
-## Donasi via QRIS
+## Donasi
 
-Jika proyek ini membantu, Anda bisa mendukung pengembangannya dengan memindai QRIS berikut. Periksa nama penerima di aplikasi pembayaran sebelum konfirmasi.
-
-[![QRIS donasi Ruvantixa](assets/qris-ruvantixa.jpg)](assets/qris-ruvantixa.jpg)
+Dukung pengembangan gopaycli melalui [ruvantixa.com/donate](https://ruvantixa.com/donate).
