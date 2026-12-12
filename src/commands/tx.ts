@@ -12,19 +12,115 @@ import {
   printSuccess,
 } from "../utils/format.js";
 
+const WIB_OFFSET_MS = 7 * 60 * 60_000;
+
+interface PeriodRange {
+  from: Date;
+  to: Date;
+  label: string;
+}
+
+/** Bagian kalender WIB (UTC+7) dari sebuah Date. */
+function wibParts(d: Date) {
+  const wib = new Date(d.getTime() + WIB_OFFSET_MS);
+  return {
+    year: wib.getUTCFullYear(),
+    month: wib.getUTCMonth(),
+    day: wib.getUTCDate(),
+    weekday: wib.getUTCDay(),
+  };
+}
+
+/** Date untuk tengah malam WIB pada tanggal tertentu. */
+function wibMidnight(year: number, month: number, day: number): Date {
+  return new Date(Date.UTC(year, month, day) - WIB_OFFSET_MS);
+}
+
 function getWibBoundary(type: "today" | "month"): Date {
-  const d = new Date();
-  const wibOffset = 7 * 60; // WIB is UTC+7
-  const localOffset = d.getTimezoneOffset(); // in minutes
-  const diff = (wibOffset + localOffset) * 60_000;
-  const wibDate = new Date(d.getTime() + diff);
-  if (type === "today") {
-    wibDate.setHours(0, 0, 0, 0);
-  } else {
-    wibDate.setDate(1);
-    wibDate.setHours(0, 0, 0, 0);
+  const now = wibParts(new Date());
+  return type === "today"
+    ? wibMidnight(now.year, now.month, now.day)
+    : wibMidnight(now.year, now.month, 1);
+}
+
+/**
+ * Rentang waktu untuk `tx`/`summary`.
+ *
+ * `/journals/search` tidak punya parameter periode di server: aplikasi
+ * GoFood Merchant mengirim `time_range` berisi `gte`/`lt`. Rentang di bawah
+ * mengikuti pilihan tanggal aplikasi (hari ini, kemarin, minggu/bulan ini
+ * dan sebelumnya) dan menerima durasi bebas seperti `1h`, `7h`, `30h`,
+ * `7d`, `30d`, atau `2w`.
+ */
+function resolvePeriod(
+  arg: string | undefined,
+  opts: { today?: boolean; month?: boolean } = {},
+): PeriodRange {
+  const now = new Date();
+  const wib = wibParts(now);
+  const argLower = (arg || "").toLowerCase().trim();
+  const since = (ms: number, label: string): PeriodRange => ({
+    from: new Date(now.getTime() - ms),
+    to: now,
+    label,
+  });
+
+  if (opts.today || argLower === "today" || argLower === "hari-ini") {
+    return { from: getWibBoundary("today"), to: now, label: "Hari Ini" };
   }
-  return new Date(wibDate.getTime() - diff);
+  if (argLower === "yesterday" || argLower === "kemarin") {
+    const todayStart = getWibBoundary("today");
+    return {
+      from: new Date(todayStart.getTime() - 86400_000),
+      to: todayStart,
+      label: "Kemarin",
+    };
+  }
+  if (argLower === "this-week" || argLower === "minggu-ini") {
+    // Senin sebagai awal minggu, sama seperti DateConfig THIS_WEEK di APK.
+    const daysSinceMonday = (wib.weekday + 6) % 7;
+    return {
+      from: wibMidnight(wib.year, wib.month, wib.day - daysSinceMonday),
+      to: now,
+      label: "Minggu Ini",
+    };
+  }
+  if (argLower === "last-week" || argLower === "minggu-lalu") {
+    const daysSinceMonday = (wib.weekday + 6) % 7;
+    const thisMonday = wibMidnight(wib.year, wib.month, wib.day - daysSinceMonday);
+    return {
+      from: new Date(thisMonday.getTime() - 7 * 86400_000),
+      to: thisMonday,
+      label: "Minggu Lalu",
+    };
+  }
+  if (opts.month || argLower === "month" || argLower === "bulan-ini") {
+    return { from: getWibBoundary("month"), to: now, label: "Bulan Ini" };
+  }
+  if (argLower === "last-month" || argLower === "bulan-lalu") {
+    const thisMonth = wibMidnight(wib.year, wib.month, 1);
+    return {
+      from: wibMidnight(wib.year, wib.month - 1, 1),
+      to: thisMonth,
+      label: "Bulan Lalu",
+    };
+  }
+
+  const hours = argLower.match(/^(\d+)\s*(?:h|hour|hours|jam)$/);
+  if (hours) {
+    const n = Math.max(1, parseInt(hours[1], 10));
+    return since(n * 3600_000, `${n} jam terakhir`);
+  }
+
+  const weeks = argLower.match(/^(\d+)\s*(?:w|week|weeks|minggu)$/);
+  if (weeks) {
+    const n = Math.max(1, parseInt(weeks[1], 10));
+    return since(n * 7 * 86400_000, `${n} minggu terakhir`);
+  }
+
+  const days = argLower.match(/^(\d+)\s*(?:d|day|days|hari)?$/);
+  const n = days ? Math.max(1, parseInt(days[1], 10)) : 7;
+  return since(n * 86400_000, `${n} hari terakhir`);
 }
 
 function summarizeHit(h: JournalHit) {
@@ -84,23 +180,12 @@ export async function cmdTx(
     process.exit(1);
   }
 
-  let fromDate: Date;
-  let periodLabel: string;
-  const argLower = (daysArg || "").toLowerCase().trim();
+  const period = resolvePeriod(daysArg, { today: opts.today, month: opts.month });
+  const fromDate = period.from;
+  const toDate = period.to;
+  const periodLabel = period.label;
 
-  if (opts.today || argLower === "today" || argLower === "hari-ini") {
-    fromDate = getWibBoundary("today");
-    periodLabel = "Hari Ini";
-  } else if (opts.month || argLower === "month" || argLower === "bulan-ini") {
-    fromDate = getWibBoundary("month");
-    periodLabel = "Bulan Ini";
-  } else {
-    const days = daysArg ? Math.max(1, parseInt(daysArg, 10) || 7) : 7;
-    fromDate = new Date(Date.now() - days * 86400_000);
-    periodLabel = `${days} hari terakhir`;
-  }
-
-  const toDateIso = new Date().toISOString();
+  const toDateIso = toDate.toISOString();
   const fromDateIso = fromDate.toISOString();
 
   const spinner = opts.json
@@ -322,24 +407,16 @@ export async function cmdSummary(periodArg: string | undefined, opts: { json?: b
   const session = requireMerchantSession();
   const client = new GobizClient(session);
 
-  let fromDate: Date;
-  let periodLabel: string;
-  const now = new Date();
-  const argLower = (periodArg || "").toLowerCase().trim();
+  const normalised = (periodArg || "").toLowerCase().trim();
+  // `summary 1` secara historis berarti hari ini; pertahankan perilaku itu.
+  const period = resolvePeriod(
+    normalised === "1" ? "today" : periodArg,
+  );
+  const fromDate = period.from;
+  const toDate = period.to;
+  const periodLabel = period.label;
 
-  if (argLower === "today" || argLower === "hari-ini" || argLower === "1") {
-    fromDate = getWibBoundary("today");
-    periodLabel = "Hari Ini";
-  } else if (argLower === "month" || argLower === "bulan-ini") {
-    fromDate = getWibBoundary("month");
-    periodLabel = "Bulan Ini";
-  } else {
-    const days = Math.max(1, parseInt(argLower || "7", 10) || 7);
-    fromDate = new Date(Date.now() - days * 86400_000);
-    periodLabel = `${days} hari terakhir`;
-  }
-
-  const toDateIso = now.toISOString();
+  const toDateIso = toDate.toISOString();
   const fromDateIso = fromDate.toISOString();
   const spinner = opts.json ? null : ora(`Mengambil ringkasan penjualan ${periodLabel}...`).start();
 

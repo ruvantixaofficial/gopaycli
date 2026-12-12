@@ -46,9 +46,51 @@ Berikut rute yang dipakai oleh implementasi merchant. Daftar ini memetakan fungs
 |---|---|---|
 | `api.gobiz.co.id` | `GET /v1/users/me`, `POST /v1/merchants/search`, `GET /v1/merchants/{id}` | Profil pengguna, daftar outlet yang dapat diakses (`hits`), dan detail outlet terpilih. |
 | `api.gobiz.co.id` | `GET /gobiz/merchants/{id}/qris_pops` | Data QRIS outlet bila tersedia; sumber untuk QRIS statis. |
-| `api.gobiz.co.id` | `POST /journals/search` | Entri jurnal untuk penelusuran transaksi. |
+| `api.gobiz.co.id` | `POST /journals/search` | Entri jurnal untuk mutasi dan riwayat transaksi. Tidak ada endpoint terpisah per periode; rentang waktu dikirim di body. |
 | `api.midtrans.com` | `POST /v1/payment-links`, `GET /v1/payment-links/{order_id}` | Buat link pembayaran, lalu ambil detailnya berdasarkan nomor pesanan. |
 | `api.midtrans.com` | `GET /v2/{id}/status`, `POST /v2/{id}/cancel` | Baca status pembayaran atau ajukan pembatalan. `monitor` membaca status secara berkala. |
+
+### Mutasi dan periode transaksi
+
+Aplikasi GoFood Merchant tidak memakai path berbeda untuk mutasi 1 jam, 7 hari, 30 hari, dan seterusnya. Semua riwayat transaksi maupun aktivitas saldo memakai satu endpoint, `POST /journals/search` pada `api.gobiz.co.id`, lalu periode ditentukan lewat rentang waktu di body:
+
+```json
+{
+  "from": 0,
+  "size": 20,
+  "sort": { "time": { "order": "desc" } },
+  "included_categories": { "incoming": ["transaction_share", "action"] },
+  "query": [
+    {
+      "op": "and",
+      "clauses": [
+        { "field": "metadata.transaction.transaction_time", "op": "gte", "value": "<mulai>" },
+        { "field": "metadata.transaction.transaction_time", "op": "lte", "value": "<selesai>" },
+        { "field": "metadata.transaction.merchant_id", "op": "equal", "value": "<id outlet>" }
+      ]
+    }
+  ],
+  "time_range": { "gte": "<mulai>", "lt": "<selesai>" }
+}
+```
+
+Nilai `gte`/`lt` adalah waktu berformat ISO 8601. `size` mengatur jumlah entri per halaman dan `from` adalah offset. Header `Accept: application/vnd.journal.v1+json` dipakai untuk riwayat transaksi; aktivitas saldo memakai varian header journal yang sama pada endpoint ini.
+
+Pilihan periode di aplikasi aslinya adalah enum tanggal (`TODAY`, `YESTERDAY`, `THIS_WEEK`, `LAST_WEEK`, `THIS_MONTH`, `LAST_MONTH`, `RANGE`), bukan 1 jam/7 jam/30 jam. Karena server hanya menerima rentang, CLI menghitung sendiri batas waktunya dalam zona WIB:
+
+| Argumen `tx`/`summary` | Rentang yang dikirim |
+|---|---|
+| `1h`, `7h`, `30h` | 1, 7, atau 30 jam terakhir |
+| `7d`, `30d`, `7`, `30` | 7 atau 30 hari terakhir |
+| `2w` | 2 minggu terakhir |
+| `today`, `hari-ini` | sejak tengah malam WIB |
+| `yesterday`, `kemarin` | kemarin penuh |
+| `this-week`, `minggu-ini` | sejak Senin minggu berjalan |
+| `last-week`, `minggu-lalu` | Senin sampai Minggu minggu lalu |
+| `month`, `bulan-ini` | sejak tanggal 1 bulan berjalan |
+| `last-month`, `bulan-lalu` | bulan lalu penuh |
+
+Tanpa argumen, `tx` memakai 7 hari terakhir. `summary` memakai rentang yang sama untuk menghitung omzet dari data teragregasi.
 
 ## Contoh: menagih Rp50.000 untuk satu pesanan
 
@@ -78,7 +120,7 @@ Semua contoh pada tabel berikut adalah argumen setelah `node dist/index.js`. Tam
 | `qris 50000 --out tagihan.png` | Membuat QR berisi nominal dari QRIS outlet. Berbeda dengan `--midtrans`, yang meminta pembuatan transaksi di server. |
 | `paylink list --limit 10`, `paylink get INV-1001` | Menemukan link lama tanpa membuat tagihan baru. |
 | `paylink delete INV-1001` | Menghapus link pembayaran. Ini berbeda dari membatalkan transaksi. |
-| `tx --today`, `tx --month --json` | Melihat transaksi hari ini atau bulan berjalan (WIB). |
+| `tx --today`, `tx --month --json` | Melihat transaksi hari ini atau bulan berjalan (WIB). Argumen periode seperti `tx 1h`, `tx 7d` memakai rentang bebas; lihat tabel mutasi di atas. |
 | `monitor ID_TRANSAKSI --interval 5` | Memeriksa status setiap lima detik. Tekan Ctrl+C untuk menghentikan pemantauan. |
 | `cancel ID_TRANSAKSI` | Meminta pembatalan transaksi; periksa ID dan statusnya terlebih dahulu. |
 | `summary`, `payout --history` | Melihat ringkasan penjualan atau riwayat pencairan. `payout` tidak mengirim dana. |

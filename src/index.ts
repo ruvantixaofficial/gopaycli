@@ -141,7 +141,7 @@ paylink
 
 program
   .command("tx [period]")
-  .description("Lihat riwayat transaksi / mutasi merchant (contoh: 7, today, month)")
+  .description("Lihat riwayat transaksi / mutasi merchant (contoh: 1h, 7h, 30h, 7d, today, yesterday, this-week, last-week, month, last-month)")
   .option("-l, --limit <n>", "Jumlah transaksi ditampilkan", "20")
   .option("-s, --source <source>", "Sumber data: journals (default) atau midtrans", "journals")
   .option("--today", "Filter mutasi transaksi hari ini (WIB)")
@@ -178,7 +178,7 @@ program
 
 program
   .command("summary [period]")
-  .description("Ringkasan total transaksi & omzet merchant (contoh: 7, today, month)")
+  .description("Ringkasan total transaksi & omzet merchant (contoh: 1h, 7h, 30h, 7d, today, month)")
   .option("--json", "Output JSON")
   .action((period, opts) => cmdSummary(period, { json: !!opts.json }));
 
