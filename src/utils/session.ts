@@ -28,7 +28,7 @@ export interface Session {
   deviceHeaders: DeviceHeaders;
 }
 
-export type GobizClientType = "go-biz-mobile";
+export type GobizClientType = "go-biz-mobile" | "go-biz-web-new";
 
 export interface MerchantSession {
   accessToken: string;

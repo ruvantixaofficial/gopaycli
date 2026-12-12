@@ -2,8 +2,21 @@ import inquirer from "inquirer";
 import ora from "ora";
 import chalk from "chalk";
 import crypto from "crypto";
-import { GobizClient, MerchantHit, MobileAccount, normalizePhone, TokenResponse } from "../api/gobizClient.js";
-import { GOBIZ_MOBILE_APP_VERSION, GOBIZ_MOBILE_CLIENT_ID } from "../api/gobizConstants.js";
+import {
+  GobizClient,
+  MerchantHit,
+  MobileAccount,
+  MobileOtpChannel,
+  normalizePhone,
+  TokenResponse,
+} from "../api/gobizClient.js";
+import {
+  GOBIZ_MOBILE_2FA_FLOW,
+  GOBIZ_MOBILE_APP_VERSION,
+  GOBIZ_MOBILE_CLIENT_ID,
+  GOBIZ_WEB_APP_VERSION,
+  GOBIZ_WEB_CLIENT_ID,
+} from "../api/gobizConstants.js";
 import {
   clearMerchantSession,
   GobizClientType,
@@ -41,7 +54,7 @@ async function finalizeMerchantLogin(
     refreshToken: tokens.refresh_token,
     uniqueId,
     clientId,
-    appVersion: GOBIZ_MOBILE_APP_VERSION,
+    appVersion: clientId === GOBIZ_MOBILE_CLIENT_ID ? GOBIZ_MOBILE_APP_VERSION : GOBIZ_WEB_APP_VERSION,
     userId: contact.accountId,
     phone: contact.phone,
     email: contact.email,
@@ -97,6 +110,134 @@ async function finalizeMerchantLogin(
   console.log();
 }
 
+const OTP_CHANNEL_LABELS: Record<string, string> = {
+  otp_sms: "SMS",
+  otp_wa: "WhatsApp",
+  otp_email: "Email",
+};
+
+function otpChannelChoices(methods: string[], defaultMethod?: string) {
+  return methods
+    .filter((m) => OTP_CHANNEL_LABELS[m])
+    .map((m) => ({
+      name: `${OTP_CHANNEL_LABELS[m]}${m === defaultMethod ? " (disarankan)" : ""}`,
+      value: m as MobileOtpChannel,
+    }));
+}
+
+/** Ask which channel the OTP should be delivered through (SMS / WhatsApp / email). */
+async function promptOtpChannel(
+  methods: string[],
+  defaultMethod?: string,
+  title = "Kirim OTP lewat:",
+): Promise<MobileOtpChannel> {
+  const choices = otpChannelChoices(methods, defaultMethod);
+  if (!choices.length) {
+    const offered = methods.length ? methods.join(", ") : "(tidak ada)";
+    throw new Error(
+      `Server hanya menawarkan metode ${offered}. CLI mendukung OTP SMS/WhatsApp/Email — silakan login lewat aplikasi GoBiz.`,
+    );
+  }
+  if (choices.length === 1) {
+    printKV("Metode OTP", choices[0].name.replace(" (disarankan)", ""));
+    return choices[0].value;
+  }
+  const { channel } = await inquirer.prompt([
+    {
+      type: "list",
+      name: "channel",
+      message: title,
+      choices,
+      default: choices.find((c) => c.value === defaultMethod)?.value ?? choices[0].value,
+    },
+  ]);
+  return channel as MobileOtpChannel;
+}
+
+/**
+ * CVSDK initiate -> OTP prompt -> verify, returning the `verification_token`.
+ * Mirrors com.scp.verification (MethodSelectionFragment -> OtpFragment).
+ */
+async function requestAndVerifyOtp(
+  client: GobizClient,
+  opts: {
+    verificationId: string;
+    methods: string[];
+    defaultMethod?: string;
+    flow?: string;
+    phone?: string;
+    email?: string;
+    title?: string;
+  },
+): Promise<string> {
+  const channel = await promptOtpChannel(opts.methods, opts.defaultMethod, opts.title);
+  const label = OTP_CHANNEL_LABELS[channel];
+
+  const sendSpin = ora(`Mengirim OTP via ${label}...`).start();
+  const otp = await client.mobileInitiateOtp({
+    verificationId: opts.verificationId,
+    verificationMethod: channel,
+    flow: opts.flow,
+    phone: opts.phone,
+    email: opts.email,
+  });
+  sendSpin.succeed(
+    `OTP dikirim via ${label}${otp.maskedTarget ? ` ke ${otp.maskedTarget}` : ""} (${otp.otpLength} digit)`,
+  );
+  if (otp.whatsappDeeplink) {
+    printKV("WhatsApp", otp.whatsappDeeplink);
+  }
+
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const { code } = await inquirer.prompt([
+      {
+        type: "input",
+        name: "code",
+        message: `Masukkan kode OTP${otp.maskedTarget ? ` (${otp.maskedTarget})` : ""}:`,
+        validate: (v: string) => v.trim().length >= 4 || "Kode OTP tidak valid",
+      },
+    ]);
+
+    const verifySpin = ora("Memverifikasi OTP...").start();
+    try {
+      const verificationToken = await client.mobileVerifyOtp({
+        verificationId: opts.verificationId,
+        verificationMethod: channel,
+        flow: opts.flow,
+        otp: code,
+        otpToken: otp.otpToken,
+      });
+      verifySpin.succeed("OTP berhasil diverifikasi");
+      return verificationToken;
+    } catch (err: any) {
+      verifySpin.fail("OTP tidak valid");
+      const errCode = String(err?.response?.data?.errors?.[0]?.code || "");
+      if (!errCode.includes("otp_invalid") || attempt === maxAttempts) throw err;
+      printWarn(`OTP salah, silakan coba lagi (${attempt}/${maxAttempts}).`);
+    }
+  }
+  throw new Error("Verifikasi OTP gagal");
+}
+
+async function selectMobileAccount(accounts: MobileAccount[]): Promise<MobileAccount> {
+  if (accounts.length === 1) return accounts[0];
+  const { accountId } = await inquirer.prompt([
+    {
+      type: "list",
+      name: "accountId",
+      message: "Pilih akun GoBiz:",
+      choices: accounts.map((a) => ({
+        name: `${a.fullname || a.email || a.phone_number || a.account_id}${
+          a.email && a.fullname ? ` — ${a.email}` : ""
+        }`,
+        value: a.account_id,
+      })),
+    },
+  ]);
+  return accounts.find((a) => a.account_id === accountId) || accounts[0];
+}
+
 export async function cmdMerchantLogin() {
   printHeader("GoBiz Merchant — Login");
 
@@ -114,229 +255,100 @@ export async function cmdMerchantLogin() {
   }
 
   const uniqueId = crypto.randomUUID();
-  const client = new GobizClient({
-    accessToken: "",
-    uniqueId,
-    clientId: GOBIZ_MOBILE_CLIENT_ID,
-    appVersion: GOBIZ_MOBILE_APP_VERSION,
-    savedAt: new Date().toISOString(),
-  });
+  const client = new GobizClient();
 
   try {
-    const { idType } = await inquirer.prompt([
-      {
-        type: "list",
-        name: "idType",
-        message: "Login GoBiz menggunakan:",
-        choices: [
-          { name: "Email terdaftar", value: "email" },
-          { name: "Nomor HP terdaftar", value: "phone" },
-        ],
-      },
-    ]);
-
-    let email: string | undefined;
-    let phone: string | undefined;
-    if (idType === "email") {
-      const ans = await inquirer.prompt([
-        {
-          type: "input",
-          name: "email",
-          message: "Email terdaftar:",
-          validate: (v: string) => v.includes("@") || "Email tidak valid",
-        },
-      ]);
-      email = ans.email.trim();
-    } else {
-      const ans = await inquirer.prompt([
-        {
-          type: "input",
-          name: "phone",
-          message: "Nomor HP terdaftar (cth: 0858... atau 858...):",
-          validate: (v: string) => normalizePhone(v).length >= 8 || "Nomor HP tidak valid",
-        },
-      ]);
-      phone = normalizePhone(ans.phone);
-    }
-
-    const methodSpin = ora("Mengambil metode login GoBiz...").start();
-    const { verificationId, methods } = await client.mobileLoginMethods({ email, phone });
-    methodSpin.stop();
-
-    const otpChoices = (["otp_email", "otp_wa", "otp_sms"] as const).filter((m) => methods.includes(m));
-    if (!otpChoices.length) {
-      throw new Error(`Tidak ada metode OTP yang tersedia (server: ${methods.join(", ")})`);
-    }
-
-    const { m1 } = await inquirer.prompt([
-      {
-        type: "list",
-        name: "m1",
-        message: "Pilih metode OTP 1FA:",
-        choices: otpChoices.map((m) => ({
-          name: m === "otp_email" ? "Email OTP (6 digit)" : m === "otp_wa" ? "WhatsApp OTP (4 digit)" : "SMS OTP (4 digit)",
-          value: m,
-        })),
-      },
-    ]);
-
-    const initSpin = ora("Mengirim OTP 1FA...").start();
-    const init1 = await client.mobileInitiateOtp({
-      flow: "login_1fa",
-      verificationId,
-      verificationMethod: m1,
-      email,
-      phone,
-    });
-    initSpin.succeed(`OTP 1FA terkirim${init1.maskedTarget ? ` ke ${init1.maskedTarget}` : ""}`);
-
-    const { otp1 } = await inquirer.prompt([
+    // GoFood Merchant logs in with the registered phone number; the CVS
+    // `methods` endpoint rejects email-only identifiers. The email OTP channel
+    // still appears because the OTP is sent to the account's registered email.
+    const ans = await inquirer.prompt([
       {
         type: "input",
-        name: "otp1",
-        message: `Masukkan kode OTP 1FA (${init1.otpLength} digit):`,
-        validate: (v: string) => v.trim().length >= 4 || "Kode OTP tidak valid",
+        name: "phone",
+        message: "Nomor HP terdaftar (cth: 0858... atau 858...):",
+        validate: (v: string) => normalizePhone(v).length >= 8 || "Nomor HP tidak valid",
       },
     ]);
+    const phone = normalizePhone(ans.phone);
 
-    const ver1Spin = ora("Memverifikasi OTP 1FA...").start();
-    const vtoken1 = await client.mobileVerifyOtp({
-      flow: "login_1fa",
-      verificationId,
-      verificationMethod: m1,
-      otp: otp1,
-      otpToken: init1.otpToken,
+    const methodSpin = ora("Memeriksa metode verifikasi yang tersedia...").start();
+    const methods = await client.mobileLoginMethods({ phone });
+    methodSpin.stop();
+    printKV(
+      "Metode tersedia",
+      methods.methods
+        .map((m) => OTP_CHANNEL_LABELS[m] || (m === "fr" ? "Face Recognition (khusus aplikasi)" : m))
+        .join(", ") || "(tidak ada)",
+    );
+
+    const verificationToken = await requestAndVerifyOtp(client, {
+      verificationId: methods.verificationId,
+      methods: methods.methods,
+      defaultMethod: methods.defaultMethod,
+      phone,
     });
-    ver1Spin.succeed("OTP 1FA berhasil diverifikasi");
 
-    const accSpin = ora("Mengambil daftar akun GoBiz...").start();
-    const { accounts, oneFaToken } = await client.mobileAccountList({
-      verificationToken: vtoken1,
+    const listSpin = ora("Mengambil daftar akun GoBiz...").start();
+    const accountList = await client.mobileAccountList({ verificationToken });
+    listSpin.succeed(`Akun ditemukan: ${accountList.accounts.length}`);
+
+    const account = await selectMobileAccount(accountList.accounts);
+
+    let exchange = await client.mobileExchangeToken({
+      accountId: account.account_id,
+      token: accountList.oneFaToken,
     });
-    accSpin.stop();
 
-    let selectedAccount: MobileAccount;
-    if (accounts.length === 1) {
-      selectedAccount = accounts[0];
-      const accDesc =
-        selectedAccount.fullname ||
-        selectedAccount.email ||
-        selectedAccount.phone_number ||
-        selectedAccount.account_id;
-      printSuccess(`Akun GoBiz: ${accDesc}`);
-    } else {
-      const { accountId } = await inquirer.prompt([
-        {
-          type: "list",
-          name: "accountId",
-          message: "Pilih akun GoBiz:",
-          choices: accounts.map((acc) => ({
-            name: `${acc.fullname || "Akun"} (${[acc.email, acc.phone_number, acc.account_id].filter(Boolean).join(" • ")})`,
-            value: acc.account_id,
-          })),
-        },
-      ]);
-      selectedAccount = accounts.find((a) => a.account_id === accountId) || accounts[0];
-    }
-
-    const ex1Spin = ora("Menghubungkan akun GoBiz...").start();
-    const ex1 = await client.mobileExchangeToken({
-      grantType: "cvs",
-      accountId: selectedAccount.account_id,
-      token: oneFaToken,
-    });
-    ex1Spin.stop();
-
-    let finalTokens = ex1.tokens;
-    if (ex1.status === "need_2fa" && ex1.twoFa) {
-      const twoFaChoices = (["otp_wa", "otp_sms", "otp_email"] as const).filter((m) =>
-        ex1.twoFa!.methods.includes(m),
-      );
-      if (!twoFaChoices.length) {
-        throw new Error(
-          `2FA diperlukan namun tidak ada metode OTP tersedia (${ex1.twoFa.methods.join(", ")})`,
-        );
-      }
-      const { m2 } = await inquirer.prompt([
-        {
-          type: "list",
-          name: "m2",
-          message: "Server meminta verifikasi 2FA. Pilih metode OTP 2FA:",
-          choices: twoFaChoices.map((m) => ({
-            name:
-              m === "otp_wa"
-                ? "WhatsApp OTP (4 digit)"
-                : m === "otp_sms"
-                  ? "SMS OTP (4 digit)"
-                  : "Email OTP (6 digit)",
-            value: m,
-          })),
-        },
-      ]);
-
-      const twoFaPhone = ex1.twoFa.phoneNumber || phone;
-      const init2Spin = ora("Mengirim OTP 2FA...").start();
-      const init2 = await client.mobileInitiateOtp({
-        flow: "login_2fa",
-        verificationId: ex1.twoFa.verificationId,
-        verificationMethod: m2,
-        email,
-        phone: twoFaPhone,
+    if (exchange.status === "need_2fa") {
+      const twoFa = exchange.twoFa!;
+      printWarn("Akun ini mengaktifkan verifikasi 2 langkah (2FA).");
+      const twoFaVerificationToken = await requestAndVerifyOtp(client, {
+        verificationId: twoFa.verificationId,
+        methods: twoFa.methods,
+        defaultMethod: twoFa.defaultMethod,
+        flow: GOBIZ_MOBILE_2FA_FLOW,
+        phone:
+          twoFa.phoneNumber && !twoFa.phoneNumber.includes("*")
+            ? normalizePhone(twoFa.phoneNumber)
+            : phone,
+        title: "Verifikasi 2 langkah — kirim OTP lewat:",
       });
-      init2Spin.succeed(`OTP 2FA terkirim${init2.maskedTarget ? ` ke ${init2.maskedTarget}` : ""}`);
-
-      const { otp2 } = await inquirer.prompt([
-        {
-          type: "input",
-          name: "otp2",
-          message: `Masukkan kode OTP 2FA (${init2.otpLength} digit):`,
-          validate: (v: string) => v.trim().length >= 4 || "Kode OTP tidak valid",
-        },
-      ]);
-
-      const ver2Spin = ora("Memverifikasi OTP 2FA...").start();
-      const vtoken2 = await client.mobileVerifyOtp({
-        flow: "login_2fa",
-        verificationId: ex1.twoFa.verificationId,
-        verificationMethod: m2,
-        otp: otp2,
-        otpToken: init2.otpToken,
-      });
-      ver2Spin.succeed("OTP 2FA berhasil diverifikasi");
-
-      const ex2Spin = ora("Menukar token 2FA...").start();
-      const ex2 = await client.mobileExchangeToken({
+      exchange = await client.mobileExchangeToken({
         grantType: "challenge",
-        accountId: selectedAccount.account_id,
-        token: ex1.twoFa.twoFaToken,
-        verificationToken: vtoken2,
+        accountId: account.account_id,
+        token: twoFa.twoFaToken,
+        verificationToken: twoFaVerificationToken,
       });
-      ex2Spin.stop();
-      finalTokens = ex2.tokens;
     }
 
-    if (!finalTokens?.access_token) {
-      throw new Error("Token akses GoBiz tidak diterima");
+    if (exchange.status !== "ok" || !exchange.tokens) {
+      throw new Error("Verifikasi 2 langkah diperlukan, namun tukar token belum berhasil.");
     }
+
     await finalizeMerchantLogin(
-      finalTokens,
+      exchange.tokens,
       uniqueId,
       {
-        email: selectedAccount.email || email,
-        phone: selectedAccount.phone_number || (phone ? `+62${phone}` : undefined),
-        accountId: selectedAccount.account_id,
-        fullname: selectedAccount.fullname,
+        email: account.email,
+        phone: account.phone_number || `+62${phone}`,
+        accountId: account.account_id,
+        fullname: account.fullname,
       },
       GOBIZ_MOBILE_CLIENT_ID,
     );
   } catch (err: any) {
-    const apiErr =
-      err?.response?.data?.errors?.[0]?.message ||
-      err?.response?.data?.message ||
-      err?.message;
-    printError(`Login gagal: ${apiErr}`);
+    const apiErr = err?.response?.data?.errors?.[0];
+    const apiErrMessage = apiErr?.message || err?.response?.data?.message || err?.message;
+    printError(`Login gagal: ${apiErrMessage}`);
+    if (apiErr?.code) {
+      console.log(chalk.dim(`  Kode: ${apiErr.code}`));
+    }
     if (err?.response?.status) {
-      console.log(chalk.dim(`  HTTP ${err.response.status} — cek apakah nomor/email terdaftar atau versi X-AppVersion perlu update.`));
+      console.log(
+        chalk.dim(
+          `  HTTP ${err.response.status} — periksa nomor/email terdaftar, masa berlaku OTP, lalu coba lagi beberapa saat.`,
+        ),
+      );
     }
     process.exit(1);
   }

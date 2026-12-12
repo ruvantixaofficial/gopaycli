@@ -36,7 +36,7 @@ program
 
 program
   .command("login")
-  .description("Login ke GoBiz Merchant via Email / Nomor HP (OTP 1FA + 2FA otomatis)")
+  .description("Login ke GoBiz Merchant via OTP (pilih SMS / WhatsApp / Email)")
   .action(cmdMerchantLogin);
 
 program
@@ -63,7 +63,7 @@ program
   .description(
     "Generate QRIS dinamis (`gopaycli qris 50000`), server-side Midtrans (`--midtrans`), atau statis (`gopaycli qris static`)"
   )
-  .option("--midtrans", "Terbitkan QRIS dinamis server-side Midtrans (status pending -> settlement; perlu sesi GoBiz Mobile)")
+  .option("--midtrans", "Terbitkan QRIS dinamis server-side Midtrans (status pending -> settlement; perlu sesi GoBiz)")
   .option("--order-id <id>", "Custom order_id untuk mode --midtrans (default: GOPAYCLI-<timestamp>)")
   .option("--title <title>", "Judul transaksi untuk mode --midtrans")
   .option("--invoice <id>", "Sisipkan Tag 62.01 (Bill Number / Invoice ID, maks 25 karakter)")
@@ -90,7 +90,7 @@ program
 
 const paylink = program
   .command("paylink")
-  .description("Kelola Midtrans Payment Link (memerlukan sesi GoBiz Mobile)");
+  .description("Kelola Midtrans Payment Link (memerlukan sesi GoBiz)");
 
 paylink
   .command("create <amount>")
@@ -172,7 +172,7 @@ program
 
 program
   .command("cancel <transaction_id>")
-  .description("Batalkan transaksi Midtrans yang masih pending (memerlukan sesi GoBiz Mobile)")
+  .description("Batalkan transaksi Midtrans yang masih pending (memerlukan sesi GoBiz)")
   .option("--json", "Output JSON")
   .action((txId, opts) => cmdCancel(txId, { json: !!opts.json }));
 

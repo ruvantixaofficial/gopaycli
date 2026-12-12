@@ -9,7 +9,13 @@ import {
   GOBIZ_MOBILE_CLIENT_ID,
   GOBIZ_MOBILE_CLIENT_SECRET,
   GOBIZ_MOBILE_CVSDK_VERSION,
+  GOBIZ_MOBILE_LOGIN_FLOW,
+  GOBIZ_MOBILE_LOGIN_SDK_VERSION,
   GOBIZ_PATHS,
+  GOBIZ_WEB_APP_ID,
+  GOBIZ_WEB_APP_VERSION,
+  GOBIZ_WEB_CLIENT_ID,
+  GOBIZ_WEB_USER_AGENT,
 } from "./gobizConstants.js";
 import { MerchantSession, saveMerchantSession } from "../utils/session.js";
 
@@ -182,6 +188,8 @@ export interface MobileLoginMethodsResponse {
   errors?: Array<{ code?: string; message?: string; message_title?: string }>;
 }
 
+export type MobileOtpChannel = "otp_sms" | "otp_wa" | "otp_email";
+
 export interface MobileOtpInitiateResponse {
   data?: {
     otp_token?: string;
@@ -195,6 +203,14 @@ export interface MobileOtpInitiateResponse {
   };
   success?: boolean;
   errors?: Array<{ code?: string; message?: string; message_title?: string }>;
+}
+
+export interface MobileOtpInitiateResult {
+  otpToken: string;
+  otpLength: number;
+  maskedTarget?: string;
+  whatsappDeeplink?: string;
+  retryTimerInSeconds?: number[];
 }
 
 export interface MobileAccount {
@@ -217,9 +233,17 @@ export interface MobileTokenExchangeResult {
     verificationId: string;
     twoFaToken: string;
     methods: string[];
+    defaultMethod?: string;
     phoneNumber?: string;
     countryCode?: string;
   };
+}
+
+export interface WebOtpRequestResult {
+  otpToken: string;
+  otpLength: number;
+  expiresIn?: number;
+  nextState?: string;
 }
 
 export class GobizClient {
@@ -235,7 +259,9 @@ export class GobizClient {
     this.session = session;
     this.uniqueId = session?.uniqueId || crypto.randomUUID();
     this.transactionId = crypto.randomUUID();
-    this.appVersion = session?.appVersion || GOBIZ_MOBILE_APP_VERSION;
+    this.appVersion =
+      session?.appVersion ||
+      (session?.clientId === GOBIZ_WEB_CLIENT_ID ? GOBIZ_WEB_APP_VERSION : GOBIZ_MOBILE_APP_VERSION);
     this.http = axios.create({
       baseURL: GOBIZ_HOSTS.api,
       timeout: 30000,
@@ -256,6 +282,10 @@ export class GobizClient {
 
   isMobileSession(): boolean {
     return this.session?.clientId === GOBIZ_MOBILE_CLIENT_ID;
+  }
+
+  isWebSession(): boolean {
+    return this.session?.clientId === GOBIZ_WEB_CLIENT_ID;
   }
 
   private mobileAuthHeaders(extra: Record<string, string> = {}): Record<string, string> {
@@ -280,6 +310,63 @@ export class GobizClient {
       "X-UniqueId": this.uniqueId,
       "Transaction-ID": this.transactionId,
       "User-Agent": "okhttp/4.12.0",
+      ...extra,
+    };
+  }
+
+  /**
+   * Headers for the login SDK (`/goto-auth/*`), mirroring `okio.setVolume`
+   * from GoFoodMerchant 5.26.0. Notably it sends X-AuthSDK-Version 3.90.0,
+   * while the CVSDK (`/cvs/*`) uses its own header set.
+   */
+  private lsdkHeaders(extra: Record<string, string> = {}): Record<string, string> {
+    return {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "Accept-Language": "id",
+      "X-AppId": GOBIZ_MOBILE_APP_ID,
+      "X-AppVersion": this.appVersion,
+      "X-User-Type": "merchant",
+      "X-UniqueId": this.uniqueId,
+      "X-DeviceOS": "Android,13",
+      "X-PhoneMake": "samsung",
+      "X-PhoneModel": "samsung,SM-A528B",
+      "X-AuthSDK-Version": GOBIZ_MOBILE_LOGIN_SDK_VERSION,
+      "X-CVSDK-Version": GOBIZ_MOBILE_CVSDK_VERSION,
+      "Transaction-ID": this.transactionId,
+      "User-Agent": "okhttp/4.12.0",
+      ...extra,
+    };
+  }
+
+  /**
+   * Browser device headers for the GoID web auth endpoints (`/goid/*`).
+   * Mirrors portal.gofoodmerchant.co.id; X-AppVersion is required.
+   */
+  private webAuthHeaders(extra: Record<string, string> = {}): Record<string, string> {
+    return {
+      Accept: "application/json, text/plain, */*",
+      "Accept-Language": "id",
+      "Authentication-Type": "go-id",
+      "Content-Type": "application/json",
+      "Gojek-Country-Code": "ID",
+      "Gojek-Timezone": "Asia/Jakarta",
+      Origin: GOBIZ_HOSTS.portal,
+      Referer: `${GOBIZ_HOSTS.portal}/`,
+      "Sec-Fetch-Dest": "empty",
+      "Sec-Fetch-Mode": "cors",
+      "Sec-Fetch-Site": "cross-site",
+      "User-Agent": GOBIZ_WEB_USER_AGENT,
+      "X-AppId": GOBIZ_WEB_APP_ID,
+      "X-AppVersion": this.appVersion,
+      "X-DeviceOS": "Web",
+      "X-PhoneMake": "Windows 10 64-bit",
+      "X-PhoneModel": "Chrome 150.0.0.0 on Windows 10 64-bit",
+      "X-Platform": "Web",
+      "X-User-Locale": "en-GB",
+      "X-User-Type": "merchant",
+      "X-UniqueId": this.uniqueId,
+      "Transaction-ID": this.transactionId,
       ...extra,
     };
   }
@@ -319,6 +406,45 @@ export class GobizClient {
       throw new Error("Tidak ada refresh_token tersimpan");
     }
 
+    if (this.isWebSession()) {
+      const phone = this.session.phone ? normalizePhone(this.session.phone) : undefined;
+      const res = await this.http.post<{
+        data?: { access_token?: string; refresh_token?: string; token_type?: string };
+        access_token?: string;
+        refresh_token?: string;
+        token_type?: string;
+        errors?: Array<{ code?: string; message?: string }>;
+      }>(
+        GOBIZ_PATHS.goidToken,
+        {
+          client_id: GOBIZ_WEB_CLIENT_ID,
+          grant_type: "refresh_token",
+          data: {
+            refresh_token: this.session.refreshToken,
+            ...(phone ? { phone_number: phone, country_code: "62" } : {}),
+          },
+        },
+        { headers: this.webAuthHeaders() },
+      );
+      const tokenData = res.data?.data ?? res.data;
+      const accessToken = tokenData?.access_token;
+      const refreshToken = tokenData?.refresh_token;
+      if (!accessToken) {
+        throw new Error(
+          res.data?.errors?.[0]?.message || "Refresh token GoBiz gagal — silakan login ulang",
+        );
+      }
+      this.session.accessToken = accessToken;
+      if (refreshToken) this.session.refreshToken = refreshToken;
+      this.session.savedAt = new Date().toISOString();
+      saveMerchantSession(this.session);
+      return {
+        access_token: accessToken,
+        refresh_token: refreshToken || this.session.refreshToken,
+        token_type: tokenData?.token_type,
+      };
+    }
+
     const res = await this.accountsHttp.post<{
       data?: { access_token?: string; refresh_token?: string; token_type?: string };
       errors?: Array<{ code?: string; message?: string }>;
@@ -331,7 +457,12 @@ export class GobizClient {
         token: this.session.refreshToken,
         scopes: [],
       },
-      { headers: this.mobileAuthHeaders() },
+      {
+        headers: this.lsdkHeaders({
+          // LSdkApi.refreshToken() signs the call with `Bearer <refresh_token>`.
+          Authorization: `Bearer ${this.session.refreshToken}`,
+        }),
+      },
     );
     const accessToken = res.data?.data?.access_token;
     const refreshToken = res.data?.data?.refresh_token;
@@ -349,24 +480,132 @@ export class GobizClient {
     };
   }
 
-  // ── Mobile Auth (accounts.goto-products.com, go-biz-mobile) ─────────────────
+  // Web Auth (api.gobiz.co.id/goid, go-biz-web-new)
+  // Browser/portal flow: phone -> OTP token -> access_token. No client_secret.
 
-  async mobileLoginMethods(identifier: { phone?: string; email?: string }): Promise<{
+  async requestLoginOtp(phone: string): Promise<WebOtpRequestResult> {
+    const res = await this.http.post<{
+      data?: {
+        otp_token?: string;
+        otp_length?: number;
+        otp_expires_in?: number;
+        expires_in?: number;
+        next_state?: string;
+      };
+      otp_token?: string;
+      otp_length?: number;
+      otp_expires_in?: number;
+      expires_in?: number;
+      next_state?: string;
+      errors?: Array<{ code?: string; message?: string }>;
+    }>(
+      GOBIZ_PATHS.goidLoginRequest,
+      {
+        client_id: GOBIZ_WEB_CLIENT_ID,
+        country_code: "62",
+        phone_number: normalizePhone(phone),
+      },
+      { headers: this.webAuthHeaders() },
+    );
+    const data = res.data?.data ?? res.data;
+    if (!data?.otp_token) {
+      throw new Error(res.data?.errors?.[0]?.message || "otp_token tidak ditemukan");
+    }
+    return {
+      otpToken: data.otp_token,
+      otpLength: data.otp_length ?? 4,
+      expiresIn: data.otp_expires_in ?? data.expires_in,
+      nextState: data.next_state,
+    };
+  }
+
+  async verifyLoginOtp(opts: { otp: string; otpToken: string }): Promise<TokenResponse> {
+    const res = await this.http.post<{
+      data?: { access_token?: string; refresh_token?: string; token_type?: string };
+      access_token?: string;
+      refresh_token?: string;
+      token_type?: string;
+      errors?: Array<{ code?: string; message?: string }>;
+    }>(
+      GOBIZ_PATHS.goidToken,
+      {
+        client_id: GOBIZ_WEB_CLIENT_ID,
+        grant_type: "otp",
+        data: {
+          otp: opts.otp.trim(),
+          otp_token: opts.otpToken,
+        },
+      },
+      { headers: this.webAuthHeaders() },
+    );
+    const tokenData = res.data?.data ?? res.data;
+    if (!tokenData?.access_token) {
+      throw new Error(res.data?.errors?.[0]?.message || "Token akses GoBiz tidak diterima");
+    }
+    return {
+      access_token: tokenData.access_token,
+      refresh_token: tokenData.refresh_token || "",
+      token_type: tokenData.token_type,
+    };
+  }
+
+  async loginWithPassword(email: string, password: string): Promise<TokenResponse> {
+    const res = await this.http.post<{
+      data?: { access_token?: string; refresh_token?: string; token_type?: string };
+      access_token?: string;
+      refresh_token?: string;
+      token_type?: string;
+      errors?: Array<{ code?: string; message?: string }>;
+    }>(
+      GOBIZ_PATHS.goidToken,
+      {
+        client_id: GOBIZ_WEB_CLIENT_ID,
+        grant_type: "password",
+        data: { email: email.trim(), password },
+      },
+      { headers: this.webAuthHeaders() },
+    );
+    const tokenData = res.data?.data ?? res.data;
+    if (!tokenData?.access_token) {
+      throw new Error(res.data?.errors?.[0]?.message || "Email atau password GoBiz salah");
+    }
+    return {
+      access_token: tokenData.access_token,
+      refresh_token: tokenData.refresh_token || "",
+      token_type: tokenData.token_type,
+    };
+  }
+
+  // ── Mobile Auth (accounts.goto-products.com, go-biz-mobile) ─────────────────
+  //
+  // Flow observed in GoFoodMerchant 5.26.0 (`com.scp.verification` + `com.scp.login`):
+  //   POST /cvs/v1/methods     -> verification_id + available OTP channels
+  //   POST /cvs/v1/initiate    -> otp_token for the chosen channel (SMS / WhatsApp / email)
+  //   POST /cvs/v1/verify      -> verification_token
+  //   POST /goto-auth/accountlist (Verification-Token) -> account_list + 1fa_token
+  //   POST /goto-auth/token    (grant_type=cvs) -> access_token + refresh_token
+
+  async mobileLoginMethods(identifier: { phone: string; email?: string }): Promise<{
     verificationId: string;
     methods: string[];
+    defaultMethod?: string;
   }> {
+    // `VerificationMethodsRequest` from com.scp.verification always carries
+    // country_code + phone_number. Email-only requests are rejected with
+    // `scp-cvs:error:validation:invalid_phone_email`, so the phone is required;
+    // `email_address` is only an extra hint.
     const body: Record<string, string> = {
       client_id: GOBIZ_MOBILE_CLIENT_ID,
       client_secret: GOBIZ_MOBILE_CLIENT_SECRET,
+      flow: GOBIZ_MOBILE_LOGIN_FLOW,
+      country_code: "+62",
+      phone_number: normalizePhone(identifier.phone),
     };
     if (identifier.email) {
-      body.email = identifier.email.trim();
-    } else if (identifier.phone) {
-      body.country_code = "+62";
-      body.phone_number = normalizePhone(identifier.phone);
+      body.email_address = identifier.email.trim();
     }
     const res = await this.accountsHttp.post<MobileLoginMethodsResponse>(
-      GOBIZ_PATHS.gotoAuthMethods,
+      GOBIZ_PATHS.cvsMethods,
       body,
       { headers: this.mobileAuthHeaders() },
     );
@@ -377,49 +616,53 @@ export class GobizClient {
     return {
       verificationId: vid,
       methods: res.data?.data?.methods || [],
+      defaultMethod: res.data?.data?.default_method,
     };
   }
 
   async mobileInitiateOtp(opts: {
-    flow: "login_1fa" | "login_2fa";
     verificationId: string;
-    verificationMethod: "otp_email" | "otp_wa" | "otp_sms";
-    email?: string;
+    verificationMethod: MobileOtpChannel;
+    flow?: string;
     phone?: string;
-  }): Promise<{ otpToken: string; otpLength: number; maskedTarget?: string }> {
+    email?: string;
+  }): Promise<MobileOtpInitiateResult> {
     const body: Record<string, string> = {
       client_id: GOBIZ_MOBILE_CLIENT_ID,
       client_secret: GOBIZ_MOBILE_CLIENT_SECRET,
-      flow: opts.flow,
+      flow: opts.flow ?? GOBIZ_MOBILE_LOGIN_FLOW,
       verification_id: opts.verificationId,
       verification_method: opts.verificationMethod,
     };
-    if (opts.email) {
-      body.email_address = opts.email.trim();
-    } else if (opts.phone) {
+    if (opts.phone) {
       body.country_code = "+62";
       body.phone_number = normalizePhone(opts.phone);
+    }
+    if (opts.email) {
+      body.email_address = opts.email.trim();
     }
     const res = await this.accountsHttp.post<MobileOtpInitiateResponse>(
       GOBIZ_PATHS.cvsInitiate,
       body,
       { headers: this.mobileAuthHeaders() },
     );
-    const otpToken = res.data?.data?.otp_token;
-    if (!otpToken) {
+    const data = res.data?.data;
+    if (!data?.otp_token) {
       throw new Error(res.data?.errors?.[0]?.message || "otp_token tidak ditemukan");
     }
     return {
-      otpToken,
-      otpLength: res.data?.data?.otp_length ?? (opts.verificationMethod === "otp_email" ? 6 : 4),
-      maskedTarget: res.data?.data?.metadata?.phone || res.data?.data?.metadata?.email,
+      otpToken: data.otp_token,
+      otpLength: data.otp_length ?? (opts.verificationMethod === "otp_email" ? 6 : 4),
+      maskedTarget: data.metadata?.phone || data.metadata?.email,
+      whatsappDeeplink: data.metadata?.whatsapp_deeplink,
+      retryTimerInSeconds: data.retry_timer_in_seconds,
     };
   }
 
   async mobileVerifyOtp(opts: {
-    flow: "login_1fa" | "login_2fa";
     verificationId: string;
-    verificationMethod: "otp_email" | "otp_wa" | "otp_sms";
+    verificationMethod: MobileOtpChannel;
+    flow?: string;
     otp: string;
     otpToken: string;
   }): Promise<string> {
@@ -431,7 +674,7 @@ export class GobizClient {
       {
         client_id: GOBIZ_MOBILE_CLIENT_ID,
         client_secret: GOBIZ_MOBILE_CLIENT_SECRET,
-        flow: opts.flow,
+        flow: opts.flow ?? GOBIZ_MOBILE_LOGIN_FLOW,
         verification_id: opts.verificationId,
         verification_method: opts.verificationMethod,
         data: {
@@ -461,10 +704,10 @@ export class GobizClient {
       GOBIZ_PATHS.gotoAuthAccountList,
       {
         client_id: GOBIZ_MOBILE_CLIENT_ID,
-        client_secret: GOBIZ_MOBILE_CLIENT_SECRET,
+        client_secret: GOBIZ_MOBILE_CLIENT_SECRET ?? "",
       },
       {
-        headers: this.mobileAuthHeaders({
+        headers: this.lsdkHeaders({
           "Verification-Token": `Bearer ${opts.verificationToken}`,
         }),
       },
@@ -500,60 +743,108 @@ export class GobizClient {
     const grantType = opts.grantType || "cvs";
     const body: Record<string, unknown> = {
       client_id: GOBIZ_MOBILE_CLIENT_ID,
-      client_secret: GOBIZ_MOBILE_CLIENT_SECRET,
+      client_secret: GOBIZ_MOBILE_CLIENT_SECRET ?? "",
       grant_type: grantType,
       token: opts.token,
       account_id: opts.accountId,
       scopes: [],
     };
 
+    // `Verification-Token` belongs to the second factor only: GoFoodMerchant
+    // sends it on the `challenge` exchange with the CVS token minted by
+    // `flow=login_2fa`. The first `cvs` exchange is authorized by the one-time
+    // `1fa_token` alone — the first-factor CVS token was already consumed by
+    // `/goto-auth/accountlist`, and re-sending it here is answered with
+    // 401 `{"message":"Invalid/Expired token"}`.
     const extraHeaders: Record<string, string> = {};
-    if (opts.verificationToken) {
+    if (grantType === "challenge" && opts.verificationToken) {
       extraHeaders["Verification-Token"] = `Bearer ${opts.verificationToken}`;
     }
 
     const res = await this.accountsHttp.post<{
-      data?: {
-        access_token?: string;
-        refresh_token?: string;
-        token_type?: string;
-        verification_id?: string;
-        "2fa_token"?: string;
-        methods?: string[];
-        phone_number?: string;
-        country_code?: string;
-      };
-      errors?: Array<{ code?: string; message?: string }>;
+      data?:
+        | {
+            access_token?: string;
+            refresh_token?: string;
+            token_type?: string;
+            verification_id?: string;
+            "2fa_token"?: string;
+            default_method?: string;
+            methods?: string[];
+            phone_number?: string;
+            country_code?: string;
+          }
+        | string;
+      success?: boolean;
+      message?: string;
+      errors?: Array<{ code?: string; message?: string; message_title?: string }>;
     }>(GOBIZ_PATHS.gotoAuthToken, body, {
-      headers: this.mobileAuthHeaders(extraHeaders),
-      validateStatus: (s) => (s >= 200 && s < 300) || s === 403,
+      headers: this.lsdkHeaders(extraHeaders),
+      validateStatus: (s) => (s >= 200 && s < 300) || (s >= 400 && s < 500),
     });
 
-    if (res.status === 403 && res.data?.data?.verification_id && res.data?.data?.["2fa_token"]) {
+    // `TokenError` maps `errors[].code === "auth:error:need_2fa"` and parses the
+    // top-level `data` payload as `Token2FaErrorData` (`data` is a JSON object or
+    // a JSON-encoded string).
+    const need2fa = res.data?.errors?.find((e) => e.code === "auth:error:need_2fa");
+    const rawData = res.data?.data;
+    const twoFaPayload =
+      need2fa !== undefined
+        ? this.parseTwoFaPayload(rawData)
+        : typeof rawData === "object" && rawData?.["2fa_token"]
+          ? rawData
+          : undefined;
+
+    if (twoFaPayload?.["2fa_token"] && twoFaPayload.verification_id) {
       return {
         status: "need_2fa",
         twoFa: {
-          verificationId: res.data.data.verification_id,
-          twoFaToken: res.data.data["2fa_token"],
-          methods: res.data.data.methods || [],
-          phoneNumber: res.data.data.phone_number,
-          countryCode: res.data.data.country_code,
+          verificationId: twoFaPayload.verification_id,
+          twoFaToken: twoFaPayload["2fa_token"],
+          methods: twoFaPayload.methods || [],
+          defaultMethod: twoFaPayload.default_method,
+          phoneNumber: twoFaPayload.phone_number,
+          countryCode: twoFaPayload.country_code,
         },
       };
     }
 
-    const accessToken = res.data?.data?.access_token;
+    const tokenData = typeof rawData === "object" ? rawData : undefined;
+    const accessToken = tokenData?.access_token;
     if (!accessToken) {
-      throw new Error(res.data?.errors?.[0]?.message || `Gagal tukar token mobile (HTTP ${res.status})`);
+      const description =
+        res.data?.errors?.[0]?.message || res.data?.message || `HTTP ${res.status}`;
+      throw new Error(`Gagal tukar token mobile (${description})`);
     }
     return {
       status: "ok",
       tokens: {
         access_token: accessToken,
-        refresh_token: res.data?.data?.refresh_token || "",
-        token_type: res.data?.data?.token_type,
+        refresh_token: tokenData?.refresh_token || "",
+        token_type: tokenData?.token_type,
       },
     };
+  }
+
+  private parseTwoFaPayload(raw: unknown): {
+    verification_id?: string;
+    "2fa_token"?: string;
+    default_method?: string;
+    methods?: string[];
+    phone_number?: string;
+    country_code?: string;
+  } | undefined {
+    if (!raw) return undefined;
+    if (typeof raw === "object") return raw as Record<string, string | string[]>;
+    if (typeof raw === "string") {
+      try {
+        const parsed = JSON.parse(raw);
+        return typeof parsed === "object" && parsed ? parsed : undefined;
+      } catch {
+        return undefined;
+      }
+    }
+    return undefined;
   }
 
   /**
