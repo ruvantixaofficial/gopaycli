@@ -36,7 +36,7 @@ Sumber alur login adalah **GoFood Merchant 5.26.0** (`GoFoodMerchant.5.26.0.xapk
 | 4. Pilih akun | `POST /goto-auth/accountlist` | `account_list` dan `1fa_token`. Jika ada beberapa akun, pengguna memilih `account_id`. |
 | 5. Buat sesi | `POST /goto-auth/token` | CLI menukar `1fa_token` untuk akun pilihan. Jika berhasil, CLI menerima `access_token` dan `refresh_token`. Jika server meminta 2FA, CLI menjalankan tahap OTP kedua (`login_2fa`), lalu melanjutkan pertukaran token. |
 
-Setelah pertukaran token berhasil, CLI mencoba mengambil data outlet dan menyimpan sesi di `~/.gopaycli/merchant-session.json`. **Status pengujian:** login WhatsApp pada akun merchant sudah berhasil sampai daftar akun. Percobaan tersebut mendapat HTTP 401 saat menukar token; perubahan untuk tahap itu sudah dibangun, tetapi keberhasilan login penuh dan 2FA belum dikonfirmasi pada akun nyata.
+Setelah pertukaran token berhasil, CLI mencoba mengambil data outlet dan menyimpan sesi di `~/.gopaycli/merchant-session.json`. **Status pengujian:** alur login sudah diuji end-to-end pada akun merchant nyata. Faktor pertama lewat OTP WhatsApp terkirim dan terverifikasi, daftar akun berhasil diambil, akun meminta 2FA lewat OTP email, lalu pertukaran token (`cvs` dan `challenge`) berhasil dan sesi tersimpan. Pengambilan outlet dan riwayat jurnal juga sudah dicoba dengan sesi hasil login tersebut. Kanal SMS tersedia di server, tetapi belum diuji terpisah.
 
 ### Endpoint setelah login
 
