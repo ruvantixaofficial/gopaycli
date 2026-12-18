@@ -43,6 +43,23 @@ function getWibBoundary(type: "today" | "month"): Date {
     : wibMidnight(now.year, now.month, 1);
 }
 
+/** Tanggal `yyyy-MM-dd` dalam WIB. */
+function formatWibDate(d: Date): string {
+  const p = wibParts(d);
+  return `${p.year}-${String(p.month + 1).padStart(2, "0")}-${String(p.day).padStart(2, "0")}`;
+}
+
+const WIB_MONTHS = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"];
+
+/** Waktu `dd MMM yyyy HH:mm:ss` dalam WIB, seperti tampilan aplikasi. */
+function formatWibDateTime(value: string | Date): string {
+  const d = typeof value === "string" ? new Date(value) : value;
+  if (Number.isNaN(d.getTime())) return typeof value === "string" ? value : "-";
+  const wib = new Date(d.getTime() + WIB_OFFSET_MS);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(wib.getUTCDate())} ${WIB_MONTHS[wib.getUTCMonth()]} ${wib.getUTCFullYear()} ${pad(wib.getUTCHours())}:${pad(wib.getUTCMinutes())}:${pad(wib.getUTCSeconds())}`;
+}
+
 /**
  * Rentang waktu untuk `tx`/`summary`.
  *
@@ -228,7 +245,7 @@ export async function cmdTx(
               ? chalk.yellow(s.status)
               : chalk.red(s.status);
         console.log(
-          `  ${chalk.bold(s.order_id !== "-" ? s.order_id : s.id)}  ${statusColor.padEnd(18)}  ${chalk.cyan(formatRupiah(s.gross_amount).padEnd(14))}  ${s.payment_type}${s.issuer !== "-" ? ` (${s.issuer})` : ""}  ${chalk.dim(s.time)}`,
+          `  ${chalk.bold(s.order_id !== "-" ? s.order_id : s.id)}  ${statusColor.padEnd(18)}  ${chalk.cyan(formatRupiah(s.gross_amount).padEnd(14))}  ${s.payment_type}${s.issuer !== "-" ? ` (${s.issuer})` : ""}  ${chalk.dim(formatWibDateTime(s.time))}`,
         );
       }
       console.log();
@@ -266,7 +283,7 @@ export async function cmdTx(
             ? chalk.yellow(s.status)
             : chalk.red(s.status);
       console.log(
-        `  ${chalk.bold(s.id)}  ${statusColor.padEnd(18)}  ${chalk.cyan(formatRupiah(s.gross_amount).padEnd(14))}  ${s.payment_type}${s.issuer !== "-" ? ` (${s.issuer})` : ""}  ${chalk.dim(s.time)}`,
+        `  ${chalk.bold(s.id)}  ${statusColor.padEnd(18)}  ${chalk.cyan(formatRupiah(s.gross_amount).padEnd(14))}  ${s.payment_type}${s.issuer !== "-" ? ` (${s.issuer})` : ""}  ${chalk.dim(formatWibDateTime(s.time))}`,
       );
     }
     console.log();
@@ -450,7 +467,7 @@ export async function cmdSummary(periodArg: string | undefined, opts: { json?: b
 
     printHeader(`Ringkasan Penjualan (${periodLabel})`);
     printKV("Outlet", `${session.merchantName || "-"} (${session.merchantId})`);
-    printKV("Periode", `${fromDateIso.slice(0, 10)} s/d ${toDateIso.slice(0, 10)}`);
+    printKV("Periode", `${formatWibDate(fromDate)} s/d ${formatWibDate(toDate)} (WIB)`);
 
     if (analytics?.transactions) {
       const tx = analytics.transactions;
