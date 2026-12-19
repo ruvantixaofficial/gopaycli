@@ -12,5 +12,6 @@ config.json
 *.xapk
 *.apk
 .env.*
+!.env.example
 merchant-session.json
 .gopaycli/
